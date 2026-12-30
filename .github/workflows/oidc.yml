@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   probe:
-    runs-on: [self-hosted, linux, x64, wifprobe]
+    runs-on: [self-hosted, wifprobe]
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
