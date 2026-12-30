@@ -1,6 +1,8 @@
 name: oidc-wif-probe
 
-on: push
+on:
+  push:
+  workflow_dispatch:
 
 permissions:
   id-token: write
@@ -9,8 +11,8 @@ permissions:
 jobs:
   probe:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
       - name: run probe
         run: python3 .github/scripts/probe.py
